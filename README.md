@@ -81,6 +81,7 @@ Everything comes from the environment:
 | `SCALARFX_URL` | `http://127.0.0.1:1337` | scalarfxd base URL |
 | `SCALARFX_BROKER_SLOT` | *(unset)* | default slot when a tool call omits `slot` |
 | `SCALARFX_MCP_BIND_ADDR` | `127.0.0.1:13380` | bind address |
+| `SCALARFX_MCP_ALLOWED_HOSTS` | *(unset)* | extra request `Host` headers accepted (comma-separated) — required when reverse-proxied under a public domain (rmcp's DNS-rebinding guard allows localhost by default) |
 | `RUST_LOG` | `info,scalarfx_mcp=debug` | log filter |
 
 ## Running

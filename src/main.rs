@@ -7,6 +7,9 @@
 //!                           means the header is required
 //!   SCALARFX_BROKER_SLOT    default slot when a tool call omits `slot`
 //!   SCALARFX_MCP_BIND_ADDR  bind address (default 127.0.0.1:13380)
+//!   SCALARFX_MCP_ALLOWED_HOSTS  extra request Host headers accepted (comma-
+//!                           separated; localhost always allowed) — needed
+//!                           when reverse-proxied under a public domain
 //!   RUST_LOG                log filter (default info)
 
 use std::net::SocketAddr;
@@ -46,6 +49,19 @@ async fn main() -> Result<()> {
         .parse()
         .context("SCALARFX_MCP_BIND_ADDR is not a valid address")?;
 
+    // Hostnames accepted in the request `Host` header (DNS-rebinding guard).
+    // The localhost defaults always stay; extra public hostnames come from
+    // `SCALARFX_MCP_ALLOWED_HOSTS` (comma-separated).
+    let mut config = StreamableHttpServerConfig::default();
+    config.allowed_hosts.extend(
+        std::env::var("SCALARFX_MCP_ALLOWED_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(String::from),
+    );
+
     // The env key is the fallback identity for requests without an
     // `Authorization` header; unset/empty means the header is required.
     let fallback = if api_key.trim().is_empty() {
@@ -75,7 +91,7 @@ async fn main() -> Result<()> {
             ))
         },
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        config,
     );
 
     let app = Router::new()
