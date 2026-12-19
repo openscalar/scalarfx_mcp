@@ -1,0 +1,39 @@
+[package]
+name = "scalarfx_mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "MCP server exposing the scalarfx MetaTrader 5 core-node API over streamable HTTP"
+
+[[bin]]
+name = "scalarfx_mcpd"
+path = "src/main.rs"
+
+[dependencies]
+# The typed REST client — every tool is a thin wrapper over SDK methods.
+scalarfx_sdk = { path = "../scalarfx_sdk" }
+
+# Model Context Protocol: server + streamable HTTP transport (tower service,
+# mounted into axum).
+rmcp = { version = "3.16", features = [
+    "server",
+    "macros",
+    "transport-streamable-http-server",
+    "transport-streamable-http-server-session",
+] }
+
+# JSON Schema for tool input/output types (same major as rmcp's re-export).
+schemars = "1.2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+
+# HTTP server hosting the MCP endpoint.
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
