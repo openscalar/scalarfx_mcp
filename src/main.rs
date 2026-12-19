@@ -2,8 +2,9 @@
 //!
 //! Environment:
 //!   SCALARFX_URL            scalarfxd base URL (default http://127.0.0.1:1337)
-//!   SCALARFX_API_KEY        fallback API key (required); requests carrying
-//!                           `Authorization: Bearer <key>` override it per call
+//!   SCALARFX_API_KEY        fallback API key (optional); clients send
+//!                           `Authorization: Bearer <key>` per call — unset
+//!                           means the header is required
 //!   SCALARFX_BROKER_SLOT    default slot when a tool call omits `slot`
 //!   SCALARFX_MCP_BIND_ADDR  bind address (default 127.0.0.1:13380)
 //!   RUST_LOG                log filter (default info)
@@ -31,8 +32,7 @@ async fn main() -> Result<()> {
         .init();
 
     let url = std::env::var("SCALARFX_URL").unwrap_or_else(|_| "http://127.0.0.1:1337".to_string());
-    let api_key = std::env::var("SCALARFX_API_KEY")
-        .context("SCALARFX_API_KEY is required (the user's scalarfx API key)")?;
+    let api_key = std::env::var("SCALARFX_API_KEY").unwrap_or_default();
     let default_slot = match std::env::var("SCALARFX_BROKER_SLOT") {
         Ok(raw) => Some(
             raw.trim()
@@ -46,19 +46,30 @@ async fn main() -> Result<()> {
         .parse()
         .context("SCALARFX_MCP_BIND_ADDR is not a valid address")?;
 
-    let mut client = Client::new(&url, &api_key).context("building the scalarfx SDK client")?;
-    if let Some(slot) = default_slot {
-        client = client.with_slot(slot);
+    // The env key is the fallback identity for requests without an
+    // `Authorization` header; unset/empty means the header is required.
+    let fallback = if api_key.trim().is_empty() {
+        None
+    } else {
+        let mut client = Client::new(&url, api_key.trim())
+            .context("building the scalarfx SDK client from SCALARFX_API_KEY")?;
+        if let Some(slot) = default_slot {
+            client = client.with_slot(slot);
+        }
+        Some(client)
+    };
+    if fallback.is_none() {
+        tracing::info!("SCALARFX_API_KEY unset — clients must send Authorization: Bearer <key>");
     }
 
     // The factory hands out one server handle per MCP session; each tool call
     // resolves its SDK client from the request's `Authorization: Bearer`
-    // header, falling back to the env-bound key below.
+    // header, falling back to the env-bound key when configured.
     let base_url = url.clone();
     let service = StreamableHttpService::new(
         move || {
             Ok(ScalarFxMcp::new(
-                client.clone(),
+                fallback.clone(),
                 base_url.clone(),
                 default_slot,
             ))

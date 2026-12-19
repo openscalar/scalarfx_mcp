@@ -64,7 +64,9 @@ Each MCP request may carry `Authorization: Bearer <scalarfx api key>`:
   SDK clients are cached in memory for the server lifetime; keys are never
   logged and never returned by any tool.
 - **Without the header** — the server falls back to the key bound from
-  `SCALARFX_API_KEY` in its environment.
+  `SCALARFX_API_KEY` in its environment, if one is configured. Leave that
+  variable unset to run as a pure provider: every client must then send its
+  own key, and header-less calls are rejected with a clear error.
 
 A malformed header (`Basic ...`, empty token, non-UTF-8 value) is rejected as
 an invalid-params error — it never silently falls back to the env key.
@@ -75,7 +77,7 @@ Everything comes from the environment:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SCALARFX_API_KEY` | *(required)* | fallback API key for requests without an `Authorization` header |
+| `SCALARFX_API_KEY` | *(optional)* | fallback API key for header-less requests; unset = clients must send `Authorization` |
 | `SCALARFX_URL` | `http://127.0.0.1:1337` | scalarfxd base URL |
 | `SCALARFX_BROKER_SLOT` | *(unset)* | default slot when a tool call omits `slot` |
 | `SCALARFX_MCP_BIND_ADDR` | `127.0.0.1:13380` | bind address |

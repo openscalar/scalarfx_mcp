@@ -7,15 +7,14 @@
 //!
 //! ## Authentication
 //!
-//! Each request may carry `Authorization: Bearer <scalarfx api key>`. When
-//! present, that key identifies the user for the call (per-key SDK clients
-//! are cached in memory, never logged or returned). Without the header, the
-//! server falls back to the key bound from the `SCALARFX_API_KEY`
-//! environment variable.
+//! Each request carries `Authorization: Bearer <scalarfx api key>`; that key
+//! identifies the user for the call (per-key SDK clients are cached in
+//! memory, never logged or returned).
 //!
 //! The server is configured from the environment (see `src/main.rs`):
-//! `SCALARFX_URL`, `SCALARFX_API_KEY` (fallback identity), optional
-//! `SCALARFX_BROKER_SLOT` (default slot when a tool omits `slot`) and
+//! `SCALARFX_URL`, `SCALARFX_API_KEY` (optional — a fallback identity for
+//! requests without the header; unset/empty means the header is required),
+//! optional `SCALARFX_BROKER_SLOT` (default slot when a tool omits `slot`) and
 //! `SCALARFX_MCP_BIND_ADDR`.
 
 pub mod params;
@@ -82,16 +81,17 @@ pub fn bearer_api_key(headers: &http::HeaderMap) -> Result<Option<String>, Error
     Ok(Some(token.to_string()))
 }
 
-/// The MCP server: resolves a [`scalarfx_sdk`] client per call — the request's
-/// `Authorization: Bearer <key>` wins, otherwise the env-bound fallback is
-/// used — and optionally re-pins the per-call broker slot.
+/// The MCP server: resolves a [`scalarfx_sdk`] client per call from the
+/// request's `Authorization: Bearer <key>` (cached per key); the env-bound
+/// fallback is used only when a request carries no header and a fallback key
+/// is configured. Optionally re-pins the per-call broker slot.
 #[derive(Clone)]
 pub struct ScalarFxMcp {
     base_url: String,
     default_slot: Option<i32>,
-    /// Client built from the server's `SCALARFX_API_KEY`; used when a request
-    /// carries no `Authorization` header.
-    fallback: scalarfx_sdk::Client,
+    /// Client built from `SCALARFX_API_KEY`, when one is configured; used for
+    /// requests without an `Authorization` header.
+    fallback: Option<scalarfx_sdk::Client>,
     /// Per-key clients, keyed by bearer token. Held in memory for the server
     /// lifetime; never logged or returned by any tool.
     keyed: Arc<Mutex<HashMap<String, scalarfx_sdk::Client>>>,
@@ -99,7 +99,7 @@ pub struct ScalarFxMcp {
 
 impl ScalarFxMcp {
     pub fn new(
-        fallback: scalarfx_sdk::Client,
+        fallback: Option<scalarfx_sdk::Client>,
         base_url: String,
         default_slot: Option<i32>,
     ) -> Self {
@@ -111,18 +111,31 @@ impl ScalarFxMcp {
         }
     }
 
+    /// The env-bound fallback client, or a clear error when no key is
+    /// configured and the request carried no `Authorization` header.
+    fn fallback_or_err(&self) -> Result<scalarfx_sdk::Client, ErrorData> {
+        self.fallback.clone().ok_or_else(|| {
+            ErrorData::invalid_params(
+                "no API key configured on this server — send \
+                 `Authorization: Bearer <scalarfx api key>`",
+                None,
+            )
+        })
+    }
+
     /// The SDK client for one tool call. A `Bearer` key on the request builds
-    /// (and caches) a client for that key; without a header the fallback is
-    /// used. Non-HTTP transports (no injected request parts) also fall back.
+    /// (and caches) a client for that key; without a header the configured
+    /// fallback is used (error when none). Non-HTTP transports (no injected
+    /// request parts) also use the fallback.
     fn client_for(
         &self,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<scalarfx_sdk::Client, ErrorData> {
         let Some(parts) = ctx.extensions.get::<http::request::Parts>() else {
-            return Ok(self.fallback.clone());
+            return self.fallback_or_err();
         };
         let Some(key) = bearer_api_key(&parts.headers)? else {
-            return Ok(self.fallback.clone());
+            return self.fallback_or_err();
         };
         let mut keyed = self.keyed.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(client) = keyed.get(&key) {
