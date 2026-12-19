@@ -1,6 +1,6 @@
 [package]
 name = "scalarfx_mcp"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -37,6 +37,9 @@ anyhow = "1"
 # HTTP server hosting the MCP endpoint.
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+
+# HTTP client for the live Agent Skills registry (GitHub fetch).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # Logging
 tracing = "0.1"

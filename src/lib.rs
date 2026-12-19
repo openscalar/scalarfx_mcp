@@ -14,10 +14,12 @@
 //! The server is configured from the environment (see `src/main.rs`):
 //! `SCALARFX_URL`, `SCALARFX_API_KEY` (optional — a fallback identity for
 //! requests without the header; unset/empty means the header is required),
-//! optional `SCALARFX_BROKER_SLOT` (default slot when a tool omits `slot`) and
-//! `SCALARFX_MCP_BIND_ADDR`.
+//! optional `SCALARFX_BROKER_SLOT` (default slot when a tool omits `slot`),
+//! `SCALARFX_MCP_BIND_ADDR`, and the live Agent Skills registry settings
+//! (`SCALARFX_SKILLS_REPO` / `SCALARFX_SKILLS_REF` / `SCALARFX_SKILLS_TTL_SECS`).
 
 pub mod params;
+pub mod skills;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,20 +34,27 @@ use scalarfx_sdk::{
     OrderCheckResponse, OrderDto, PositionDto, QuoteDto, SdkError, SymbolDto, TradeReceiptDto,
     VersionDto,
 };
+use skills::{SkillContent, SkillMeta, SkillRegistry};
 
 use params::Slot;
 use params::{
     AccountParams, AddBrokerParams, BookParams, CalcMarginParams, CalcProfitParams,
     CancelOrderParams, CandlesParams, ChartParams, CloseAllParams, ClosePositionParams,
-    DealsParams, DeleteBrokerParams, EditBrokerParams, EmptyParams, HistoryOrdersParams,
-    ModifyOrderParams, ModifyPositionParams, OpenMarketParams, OrderCheckParams, PendingParams,
-    PositionsParams, QuoteParams, RecentTicksParams, SymbolSpecParams, SymbolsParams, pinned,
+    DealsParams, DeleteBrokerParams, EditBrokerParams, EmptyParams, GetSkillParams,
+    HistoryOrdersParams, ModifyOrderParams, ModifyPositionParams, OpenMarketParams,
+    OrderCheckParams, PendingParams, PositionsParams, QuoteParams, RecentTicksParams,
+    SymbolSpecParams, SymbolsParams, pinned,
 };
 
 /// Wrap an SDK failure as a tool-level MCP error. The message carries the
 /// HTTP status and the server's own error text, which is what an AI caller
 /// needs to react (401 → bad key, 422 → broker refusal, 404 → missing slot).
 fn tool_err(e: SdkError) -> ErrorData {
+    ErrorData::internal_error(e.to_string(), None)
+}
+
+/// Wrap a skills-registry failure (GitHub fetch, validation) as a tool error.
+fn skills_err(e: anyhow::Error) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
 }
 
@@ -95,6 +104,9 @@ pub struct ScalarFxMcp {
     /// Per-key clients, keyed by bearer token. Held in memory for the server
     /// lifetime; never logged or returned by any tool.
     keyed: Arc<Mutex<HashMap<String, scalarfx_sdk::Client>>>,
+    /// Live Agent Skills registry (`list_skills` / `get_skill`). Shared
+    /// across sessions; no API key involved.
+    skills: Arc<SkillRegistry>,
 }
 
 impl ScalarFxMcp {
@@ -102,12 +114,14 @@ impl ScalarFxMcp {
         fallback: Option<scalarfx_sdk::Client>,
         base_url: String,
         default_slot: Option<i32>,
+        skills: Arc<SkillRegistry>,
     ) -> Self {
         Self {
             base_url,
             default_slot,
             fallback,
             keyed: Arc::new(Mutex::new(HashMap::new())),
+            skills,
         }
     }
 
@@ -654,11 +668,36 @@ impl ScalarFxMcp {
             .map_err(tool_err)?;
         Ok(Json(serde_json::json!({ "deleted": true, "slot": p.slot })))
     }
+
+    // -- agent skills ---------------------------------------------------------
+
+    #[tool(
+        description = "List the scalarfx Agent Skills (name + description), fetched live from the skills repo (openscalar/scalarfx_skills) with a TTL cache. No API key needed.",
+        annotations(title = "List skills", read_only_hint = true)
+    )]
+    async fn list_skills(&self) -> Result<Json<Vec<SkillMeta>>, ErrorData> {
+        self.skills.list().await.map(Json).map_err(skills_err)
+    }
+
+    #[tool(
+        description = "Fetch one Agent Skill document: the named skill's SKILL.md, or a file inside its directory (e.g. references/indicators.md). No API key needed.",
+        annotations(title = "Get skill", read_only_hint = true)
+    )]
+    async fn get_skill(
+        &self,
+        Parameters(p): Parameters<GetSkillParams>,
+    ) -> Result<Json<SkillContent>, ErrorData> {
+        self.skills
+            .get(&p.name, p.path.as_deref())
+            .await
+            .map(Json)
+            .map_err(skills_err)
+    }
 }
 
 #[tool_handler(
     name = "scalarfx",
-    version = "0.1.1",
-    instructions = "scalarfx MT5 core-node API. Every tool takes an optional `slot` to pin a broker account; omit it for the server default (lowest slot). Trading tools are destructive — `close_all` is an emergency sweep that closes everything on the resolved broker. Broker refusals arrive as tool errors carrying the broker retcode. The `add_broker` / `edit_broker` / `delete_broker` tools manage the user's broker registry itself (their `slot` is the registry slot, not a trade pin) and validate credentials against the live broker."
+    version = "0.2.0",
+    instructions = "scalarfx MT5 core-node API. Every tool takes an optional `slot` to pin a broker account; omit it for the server default (lowest slot). Trading tools are destructive — `close_all` is an emergency sweep that closes everything on the resolved broker. Broker refusals arrive as tool errors carrying the broker retcode. The `add_broker` / `edit_broker` / `delete_broker` tools manage the user's broker registry itself (their `slot` is the registry slot, not a trade pin) and validate credentials against the live broker. The `list_skills` / `get_skill` tools serve the scalarfx Agent Skills (workflows and safety rules for using this API) and need no API key."
 )]
 impl ServerHandler for ScalarFxMcp {}

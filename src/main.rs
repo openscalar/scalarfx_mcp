@@ -10,6 +10,11 @@
 //!   SCALARFX_MCP_ALLOWED_HOSTS  extra request Host headers accepted (comma-
 //!                           separated; localhost always allowed) — needed
 //!                           when reverse-proxied under a public domain
+//!   SCALARFX_SKILLS_REPO     GitHub `owner/repo` for the live Agent Skills
+//!                           registry (default openscalar/scalarfx_skills)
+//!   SCALARFX_SKILLS_REF      git ref to serve skills from (default: the
+//!                           repo's default branch, auto-detected)
+//!   SCALARFX_SKILLS_TTL_SECS skill-index cache TTL in seconds (default 900)
 //!   RUST_LOG                log filter (default info)
 
 use std::net::SocketAddr;
@@ -22,7 +27,10 @@ use rmcp::transport::StreamableHttpServerConfig;
 use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use scalarfx_mcp::ScalarFxMcp;
+use scalarfx_mcp::skills::SkillRegistry;
 use scalarfx_sdk::Client;
+use std::sync::Arc;
+use std::time::Duration;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -78,6 +86,25 @@ async fn main() -> Result<()> {
         tracing::info!("SCALARFX_API_KEY unset — clients must send Authorization: Bearer <key>");
     }
 
+    // Live Agent Skills registry (list_skills / get_skill): fetched from
+    // GitHub, index cached for the TTL. No API key involved.
+    let skills_repo = std::env::var("SCALARFX_SKILLS_REPO")
+        .unwrap_or_else(|_| "openscalar/scalarfx_skills".to_string());
+    let skills_ref = std::env::var("SCALARFX_SKILLS_REF")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let skills_ttl = std::env::var("SCALARFX_SKILLS_TTL_SECS")
+        .unwrap_or_else(|_| "900".to_string())
+        .trim()
+        .parse::<u64>()
+        .with_context(|| "SCALARFX_SKILLS_TTL_SECS is not an integer")?;
+    let skills = Arc::new(SkillRegistry::new(
+        &skills_repo,
+        skills_ref.as_deref(),
+        Duration::from_secs(skills_ttl),
+    ));
+
     // The factory hands out one server handle per MCP session; each tool call
     // resolves its SDK client from the request's `Authorization: Bearer`
     // header, falling back to the env-bound key when configured.
@@ -88,6 +115,7 @@ async fn main() -> Result<()> {
                 fallback.clone(),
                 base_url.clone(),
                 default_slot,
+                skills.clone(),
             ))
         },
         LocalSessionManager::default().into(),

@@ -1,18 +1,21 @@
 # scalarfx_mcp
 
 MCP server exposing the **scalarfx** MetaTrader 5 core-node API over
-[streamable HTTP](https://modelcontextprotocol.io). Every tool is a thin
-wrapper over a [`scalarfx_sdk`] method, so an MCP client (Claude, Codex, OpenCode, an agent
+[streamable HTTP](https://modelcontextprotocol.io). Every trading tool is a
+thin wrapper over a [`scalarfx_sdk`] method, so an MCP client (Claude, Codex, OpenCode, an agent
 runtime, the MCP inspector) gets the full trading surface — market data,
 orders, positions, and broker-account management. Identity is per call: a
-request may carry `Authorization: Bearer <scalarfx api key>`, otherwise the
-server falls back to the key bound in its environment.
+request carries `Authorization: Bearer <scalarfx api key>`; without it the
+server uses its env-bound key, if one is configured (unset → the header is
+required). Two additional tools serve the scalarfx **Agent Skills** (workflow
+documentation) fetched live from the skills repo — no API key needed.
 
 ```
 MCP client → streamable HTTP → scalarfx_mcpd → REST/WS → scalarfxd → MT5 brokers
+                            ↘ skills registry → GitHub (openscalar/scalarfx_skills)
 ```
 
-## Tools (28)
+## Tools (30)
 
 | Group | Tools |
 |---|---|
@@ -21,6 +24,13 @@ MCP client → streamable HTTP → scalarfx_mcpd → REST/WS → scalarfxd → M
 | Checks & calcs | `check_order`, `calc_profit`, `calc_margin` |
 | Trading (destructive) | `open_market`, `place_pending`, `modify_position`, `modify_order`, `cancel_order`, `close_position`, `close_all` |
 | Broker management (destructive) | `add_broker`, `edit_broker`, `delete_broker` |
+| Agent skills | `list_skills`, `get_skill` |
+
+`list_skills` returns the skill index (name + description) from the skills
+repo; `get_skill` fetches one skill's `SKILL.md` or a file inside its
+directory (e.g. `references/indicators.md`). The index is cached (TTL, default
+15 min) and a fetch failure serves the stale cache. These two tools need no
+API key and no broker account — skills are public documentation.
 
 Trading and management tools carry the `destructiveHint` annotation; read tools
 carry `readOnlyHint`. Broker refusals arrive as tool errors carrying the HTTP
@@ -41,7 +51,8 @@ into two groups in that state:
 - **Work without any broker account:** `health`, `version`,
   `list_broker_accounts`, `add_broker`, `edit_broker`, `delete_broker` —
   these authenticate by API key alone, so the first account can be
-  registered (and accounts managed after deleting the last one).
+  registered (and accounts managed after deleting the last one). `list_skills`
+  and `get_skill` need no API key at all.
 - **Fail until one account exists:** everything else. Without a `slot`
   pin the call returns `invalid API key` (the key is valid but resolves to
   no broker); with a pin it returns `no broker account at slot N`.
@@ -82,6 +93,9 @@ Everything comes from the environment:
 | `SCALARFX_BROKER_SLOT` | *(unset)* | default slot when a tool call omits `slot` |
 | `SCALARFX_MCP_BIND_ADDR` | `127.0.0.1:13380` | bind address |
 | `SCALARFX_MCP_ALLOWED_HOSTS` | *(unset)* | extra request `Host` headers accepted (comma-separated) — required when reverse-proxied under a public domain (rmcp's DNS-rebinding guard allows localhost by default) |
+| `SCALARFX_SKILLS_REPO` | `openscalar/scalarfx_skills` | GitHub `owner/repo` for the live Agent Skills registry |
+| `SCALARFX_SKILLS_REF` | *(repo default branch)* | git ref skills are served from; unset auto-detects the default branch |
+| `SCALARFX_SKILLS_TTL_SECS` | `900` | skill-index cache TTL in seconds |
 | `RUST_LOG` | `info,scalarfx_mcp=debug` | log filter |
 
 ## Running
@@ -141,13 +155,17 @@ sends them on every request of the session automatically.
   (`BrokerAccountDto` carries only slot / account / server).
 - `close_all` is an emergency sweep: best-effort, multi-pass, and reported
   per-ticket (`closed` receipts + `failed` list).
+- Skill content is fetched from the configured GitHub repo; skill names and
+  paths are validated (slug names, no traversal) and only files under
+  `skills/<name>/` can be served. `list_skills` / `get_skill` never touch user
+  data or require a key.
 
 ## Development
 
 ```sh
 cargo fmt
 cargo clippy --all-targets -- -D warnings
-cargo test          # 6 tests: JSON-Schema shapes, param → SDK request conversion, slot pinning
+cargo test          # 13 tests: JSON-Schema shapes, param → SDK request conversion, slot pinning, bearer parsing, skills frontmatter + path validation
 ```
 
 Requires Rust 1.88+ (edition 2024). Built on `rmcp` (streamable HTTP server

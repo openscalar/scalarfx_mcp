@@ -31,6 +31,18 @@ pub fn pinned(client: &Client, slot: Option<i32>) -> Client {
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 pub struct EmptyParams {}
 
+/// Fetch one Agent Skill document via the live skills registry.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct GetSkillParams {
+    #[schemars(description = "Skill name from `list_skills`, e.g. `scalarfx-setup`")]
+    pub name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional file inside the skill directory, e.g. `references/indicators.md`; omitted = the skill's SKILL.md"
+    )]
+    pub path: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Read tools
 // ---------------------------------------------------------------------------
