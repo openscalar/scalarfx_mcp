@@ -1802,6 +1802,8 @@ dependencies = [
 [[package]]
 name = "scalarfx_sdk"
 version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73ba2cb50e66141fc38fdbcbc60e73644c228fdba2e39c39a63f8dbfa1a79c09"
 dependencies = [
  "futures-util",
  "reqwest",

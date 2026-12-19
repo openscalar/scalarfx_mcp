@@ -11,8 +11,8 @@ name = "scalarfx_mcpd"
 path = "src/main.rs"
 
 [dependencies]
-# The typed REST client — every tool is a thin wrapper over SDK methods.
-scalarfx_sdk = { path = "../scalarfx_sdk" }
+# The typed REST client from crates.io (pulls scalarfx_api from the registry).
+scalarfx_sdk = "0.1.1"
 
 # Model Context Protocol: server + streamable HTTP transport (tower service,
 # mounted into axum).
