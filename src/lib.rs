@@ -5,15 +5,28 @@
 //! method; tool parameters add an optional `slot` pin so one MCP connection
 //! can act across a user's broker accounts.
 //!
+//! ## Authentication
+//!
+//! Each request may carry `Authorization: Bearer <scalarfx api key>`. When
+//! present, that key identifies the user for the call (per-key SDK clients
+//! are cached in memory, never logged or returned). Without the header, the
+//! server falls back to the key bound from the `SCALARFX_API_KEY`
+//! environment variable.
+//!
 //! The server is configured from the environment (see `src/main.rs`):
-//! `SCALARFX_URL`, `SCALARFX_API_KEY`, optional `SCALARFX_BROKER_SLOT`
-//! (default slot when a tool omits `slot`) and `SCALARFX_MCP_BIND_ADDR`.
+//! `SCALARFX_URL`, `SCALARFX_API_KEY` (fallback identity), optional
+//! `SCALARFX_BROKER_SLOT` (default slot when a tool omits `slot`) and
+//! `SCALARFX_MCP_BIND_ADDR`.
 
 pub mod params;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use rmcp::handler::server::wrapper::Json;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use scalarfx_sdk::{
     AccountDto, AddBrokerRequest, BookDto, BrokerAccountDto, CalcMarginDto, CalcProfitDto,
     CandleDto, CloseAllPositionsDto, DealDto, EditBrokerRequest, MyBrokerAccountsDto,
@@ -37,16 +50,95 @@ fn tool_err(e: SdkError) -> ErrorData {
     ErrorData::internal_error(e.to_string(), None)
 }
 
-/// The MCP server: one shared SDK client, cloned per call (cheap) and
-/// optionally re-pinned to a per-call broker slot.
+/// Extract a scalarfx API key from request headers.
+///
+/// `Authorization: Bearer <key>` (scheme case-insensitive) → `Some(key)`;
+/// no header → `None` (the caller falls back to the server's env-bound key);
+/// a malformed header → `Err(invalid_params)`. The key itself is never
+/// logged.
+pub fn bearer_api_key(headers: &http::HeaderMap) -> Result<Option<String>, ErrorData> {
+    let Some(raw) = headers.get(http::header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let raw = raw
+        .to_str()
+        .map_err(|_| ErrorData::invalid_params("Authorization header is not valid UTF-8", None))?;
+    let (scheme, token) = raw.split_once(' ').ok_or_else(|| {
+        ErrorData::invalid_params("Authorization header must be `Bearer <api key>`", None)
+    })?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(ErrorData::invalid_params(
+            "Authorization scheme must be `Bearer`",
+            None,
+        ));
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(ErrorData::invalid_params(
+            "Authorization header carries an empty API key",
+            None,
+        ));
+    }
+    Ok(Some(token.to_string()))
+}
+
+/// The MCP server: resolves a [`scalarfx_sdk`] client per call — the request's
+/// `Authorization: Bearer <key>` wins, otherwise the env-bound fallback is
+/// used — and optionally re-pins the per-call broker slot.
 #[derive(Clone)]
 pub struct ScalarFxMcp {
-    client: scalarfx_sdk::Client,
+    base_url: String,
+    default_slot: Option<i32>,
+    /// Client built from the server's `SCALARFX_API_KEY`; used when a request
+    /// carries no `Authorization` header.
+    fallback: scalarfx_sdk::Client,
+    /// Per-key clients, keyed by bearer token. Held in memory for the server
+    /// lifetime; never logged or returned by any tool.
+    keyed: Arc<Mutex<HashMap<String, scalarfx_sdk::Client>>>,
 }
 
 impl ScalarFxMcp {
-    pub fn new(client: scalarfx_sdk::Client) -> Self {
-        Self { client }
+    pub fn new(
+        fallback: scalarfx_sdk::Client,
+        base_url: String,
+        default_slot: Option<i32>,
+    ) -> Self {
+        Self {
+            base_url,
+            default_slot,
+            fallback,
+            keyed: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The SDK client for one tool call. A `Bearer` key on the request builds
+    /// (and caches) a client for that key; without a header the fallback is
+    /// used. Non-HTTP transports (no injected request parts) also fall back.
+    fn client_for(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<scalarfx_sdk::Client, ErrorData> {
+        let Some(parts) = ctx.extensions.get::<http::request::Parts>() else {
+            return Ok(self.fallback.clone());
+        };
+        let Some(key) = bearer_api_key(&parts.headers)? else {
+            return Ok(self.fallback.clone());
+        };
+        let mut keyed = self.keyed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = keyed.get(&key) {
+            return Ok(client.clone());
+        }
+        let mut client = scalarfx_sdk::Client::new(&self.base_url, &key).map_err(|e| {
+            ErrorData::invalid_params(
+                format!("Authorization header carries an unusable scalarfx API key: {e}"),
+                None,
+            )
+        })?;
+        if let Some(slot) = self.default_slot {
+            client = client.with_slot(slot);
+        }
+        keyed.insert(key, client.clone());
+        Ok(client)
     }
 }
 
@@ -61,8 +153,11 @@ impl ScalarFxMcp {
     async fn health(
         &self,
         Parameters(_p): Parameters<EmptyParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<serde_json::Value>, ErrorData> {
-        Ok(Json(self.client.health().await.map_err(tool_err)?))
+        Ok(Json(
+            self.client_for(&ctx)?.health().await.map_err(tool_err)?,
+        ))
     }
 
     #[tool(
@@ -72,8 +167,11 @@ impl ScalarFxMcp {
     async fn version(
         &self,
         Parameters(_p): Parameters<EmptyParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<VersionDto>, ErrorData> {
-        Ok(Json(self.client.version().await.map_err(tool_err)?))
+        Ok(Json(
+            self.client_for(&ctx)?.version().await.map_err(tool_err)?,
+        ))
     }
 
     // -- reads ---------------------------------------------------------------
@@ -85,9 +183,10 @@ impl ScalarFxMcp {
     async fn account(
         &self,
         Parameters(p): Parameters<AccountParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<AccountDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .account()
                 .await
                 .map_err(tool_err)?,
@@ -101,9 +200,10 @@ impl ScalarFxMcp {
     async fn list_symbols(
         &self,
         Parameters(p): Parameters<SymbolsParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<Vec<SymbolDto>>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .symbols()
                 .await
                 .map_err(tool_err)?,
@@ -117,9 +217,10 @@ impl ScalarFxMcp {
     async fn symbol_spec(
         &self,
         Parameters(p): Parameters<SymbolSpecParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<Vec<SymbolDto>>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .symbol_spec(&p.name)
                 .await
                 .map_err(tool_err)?,
@@ -133,9 +234,10 @@ impl ScalarFxMcp {
     async fn quote(
         &self,
         Parameters(p): Parameters<QuoteParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<QuoteDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .quote(&p.symbol)
                 .await
                 .map_err(tool_err)?,
@@ -149,9 +251,10 @@ impl ScalarFxMcp {
     async fn book(
         &self,
         Parameters(p): Parameters<BookParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<BookDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .book(&p.symbol)
                 .await
                 .map_err(tool_err)?,
@@ -165,9 +268,10 @@ impl ScalarFxMcp {
     async fn recent_ticks(
         &self,
         Parameters(p): Parameters<RecentTicksParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<Vec<QuoteDto>>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .ticks(
                     &p.symbol,
                     p.count.unwrap_or(scalarfx_sdk::DEFAULT_TICK_COUNT),
@@ -184,9 +288,10 @@ impl ScalarFxMcp {
     async fn candles(
         &self,
         Parameters(p): Parameters<CandlesParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<Vec<CandleDto>>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .candles(
                     &p.symbol,
                     p.tf.as_deref().unwrap_or("M1"),
@@ -207,9 +312,10 @@ impl ScalarFxMcp {
     async fn chart(
         &self,
         Parameters(p): Parameters<ChartParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<Vec<CandleDto>>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .chart(&p.symbol, &p.tf, &p.range, p.count.unwrap_or(500))
                 .await
                 .map_err(tool_err)?,
@@ -223,9 +329,10 @@ impl ScalarFxMcp {
     async fn list_deals(
         &self,
         Parameters(p): Parameters<DealsParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<Vec<DealDto>>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .deals(p.from, p.to)
                 .await
                 .map_err(tool_err)?,
@@ -239,9 +346,10 @@ impl ScalarFxMcp {
     async fn list_history_orders(
         &self,
         Parameters(p): Parameters<HistoryOrdersParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<Vec<OrderDto>>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .history_orders(p.from, p.to)
                 .await
                 .map_err(tool_err)?,
@@ -255,9 +363,10 @@ impl ScalarFxMcp {
     async fn list_positions(
         &self,
         Parameters(p): Parameters<PositionsParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<Vec<PositionDto>>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .positions(&p.to_filter())
                 .await
                 .map_err(tool_err)?,
@@ -271,9 +380,10 @@ impl ScalarFxMcp {
     async fn list_orders(
         &self,
         Parameters(p): Parameters<PositionsParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<Vec<OrderDto>>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .orders(&p.to_filter())
                 .await
                 .map_err(tool_err)?,
@@ -287,9 +397,10 @@ impl ScalarFxMcp {
     async fn check_order(
         &self,
         Parameters(p): Parameters<OrderCheckParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<OrderCheckResponse>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .order_check(&p.to_request())
                 .await
                 .map_err(tool_err)?,
@@ -303,9 +414,10 @@ impl ScalarFxMcp {
     async fn calc_profit(
         &self,
         Parameters(p): Parameters<CalcProfitParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<CalcProfitDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .calc_profit(&p.to_request())
                 .await
                 .map_err(tool_err)?,
@@ -319,9 +431,10 @@ impl ScalarFxMcp {
     async fn calc_margin(
         &self,
         Parameters(p): Parameters<CalcMarginParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<CalcMarginDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .calc_margin(&p.to_request())
                 .await
                 .map_err(tool_err)?,
@@ -335,9 +448,13 @@ impl ScalarFxMcp {
     async fn list_broker_accounts(
         &self,
         Parameters(_p): Parameters<EmptyParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<MyBrokerAccountsDto>, ErrorData> {
         Ok(Json(
-            self.client.my_broker_accounts().await.map_err(tool_err)?,
+            self.client_for(&ctx)?
+                .my_broker_accounts()
+                .await
+                .map_err(tool_err)?,
         ))
     }
 
@@ -350,9 +467,10 @@ impl ScalarFxMcp {
     async fn open_market(
         &self,
         Parameters(p): Parameters<OpenMarketParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<TradeReceiptDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .open_market(&p.to_request())
                 .await
                 .map_err(tool_err)?,
@@ -366,9 +484,10 @@ impl ScalarFxMcp {
     async fn place_pending(
         &self,
         Parameters(p): Parameters<PendingParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<TradeReceiptDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .place_pending(&p.to_request())
                 .await
                 .map_err(tool_err)?,
@@ -382,9 +501,10 @@ impl ScalarFxMcp {
     async fn modify_position(
         &self,
         Parameters(p): Parameters<ModifyPositionParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<TradeReceiptDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .modify_position(p.ticket, &p.to_request())
                 .await
                 .map_err(tool_err)?,
@@ -398,9 +518,10 @@ impl ScalarFxMcp {
     async fn modify_order(
         &self,
         Parameters(p): Parameters<ModifyOrderParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<TradeReceiptDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .modify_order(p.ticket, &p.to_request())
                 .await
                 .map_err(tool_err)?,
@@ -414,9 +535,10 @@ impl ScalarFxMcp {
     async fn cancel_order(
         &self,
         Parameters(p): Parameters<CancelOrderParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<TradeReceiptDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .cancel_order(p.ticket)
                 .await
                 .map_err(tool_err)?,
@@ -430,9 +552,10 @@ impl ScalarFxMcp {
     async fn close_position(
         &self,
         Parameters(p): Parameters<ClosePositionParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<TradeReceiptDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .close_position(p.ticket, &p.to_request())
                 .await
                 .map_err(tool_err)?,
@@ -446,9 +569,10 @@ impl ScalarFxMcp {
     async fn close_all(
         &self,
         Parameters(p): Parameters<CloseAllParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<CloseAllPositionsDto>, ErrorData> {
         Ok(Json(
-            pinned(&self.client, p.slot())
+            pinned(&self.client_for(&ctx)?, p.slot())
                 .close_all()
                 .await
                 .map_err(tool_err)?,
@@ -464,9 +588,10 @@ impl ScalarFxMcp {
     async fn add_broker(
         &self,
         Parameters(p): Parameters<AddBrokerParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<BrokerAccountDto>, ErrorData> {
         Ok(Json(
-            self.client
+            self.client_for(&ctx)?
                 .add_broker(&AddBrokerRequest {
                     server: p.server,
                     account: p.account,
@@ -484,9 +609,10 @@ impl ScalarFxMcp {
     async fn edit_broker(
         &self,
         Parameters(p): Parameters<EditBrokerParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<BrokerAccountDto>, ErrorData> {
         Ok(Json(
-            self.client
+            self.client_for(&ctx)?
                 .edit_broker(
                     p.slot,
                     &EditBrokerRequest {
@@ -507,15 +633,19 @@ impl ScalarFxMcp {
     async fn delete_broker(
         &self,
         Parameters(p): Parameters<DeleteBrokerParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<Json<serde_json::Value>, ErrorData> {
-        self.client.delete_broker(p.slot).await.map_err(tool_err)?;
+        self.client_for(&ctx)?
+            .delete_broker(p.slot)
+            .await
+            .map_err(tool_err)?;
         Ok(Json(serde_json::json!({ "deleted": true, "slot": p.slot })))
     }
 }
 
 #[tool_handler(
     name = "scalarfx",
-    version = "0.1.0",
+    version = "0.1.1",
     instructions = "scalarfx MT5 core-node API. Every tool takes an optional `slot` to pin a broker account; omit it for the server default (lowest slot). Trading tools are destructive — `close_all` is an emergency sweep that closes everything on the resolved broker. Broker refusals arrive as tool errors carrying the broker retcode. The `add_broker` / `edit_broker` / `delete_broker` tools manage the user's broker registry itself (their `slot` is the registry slot, not a trade pin) and validate credentials against the live broker."
 )]
 impl ServerHandler for ScalarFxMcp {}

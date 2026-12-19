@@ -4,8 +4,9 @@ MCP server exposing the **scalarfx** MetaTrader 5 core-node API over
 [streamable HTTP](https://modelcontextprotocol.io). Every tool is a thin
 wrapper over a [`scalarfx_sdk`] method, so an MCP client (Claude, Codex, OpenCode, an agent
 runtime, the MCP inspector) gets the full trading surface — market data,
-orders, positions, and broker-account management — with one API key bound
-server-side.
+orders, positions, and broker-account management. Identity is per call: a
+request may carry `Authorization: Bearer <scalarfx api key>`, otherwise the
+server falls back to the key bound in its environment.
 
 ```
 MCP client → streamable HTTP → scalarfx_mcpd → REST/WS → scalarfxd → MT5 brokers
@@ -55,13 +56,26 @@ First-run flow for an MCP client:
 3. From there, `account`, market data, and the trading tools work on the
    default slot (lowest in use) or on an explicit `slot` pin.
 
+## Authentication
+
+Each MCP request may carry `Authorization: Bearer <scalarfx api key>`:
+
+- **With the header** — that key identifies the user for the call. Per-key
+  SDK clients are cached in memory for the server lifetime; keys are never
+  logged and never returned by any tool.
+- **Without the header** — the server falls back to the key bound from
+  `SCALARFX_API_KEY` in its environment.
+
+A malformed header (`Basic ...`, empty token, non-UTF-8 value) is rejected as
+an invalid-params error — it never silently falls back to the env key.
+
 ## Configuration
 
 Everything comes from the environment:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SCALARFX_API_KEY` | *(required)* | API key of the user to expose |
+| `SCALARFX_API_KEY` | *(required)* | fallback API key for requests without an `Authorization` header |
 | `SCALARFX_URL` | `http://127.0.0.1:1337` | scalarfxd base URL |
 | `SCALARFX_BROKER_SLOT` | *(unset)* | default slot when a tool call omits `slot` |
 | `SCALARFX_MCP_BIND_ADDR` | `127.0.0.1:13380` | bind address |
@@ -78,26 +92,41 @@ Endpoints: `POST /mcp` (streamable HTTP), `GET /health`.
 
 ### Client setup
 
-Any MCP client that speaks streamable HTTP; e.g. a generic config:
+Any MCP client that speaks streamable HTTP. E.g. an OpenCode-style remote
+config:
 
 ```json
 {
-  "mcpServers": {
+  "mcp": {
     "scalarfx": {
-      "url": "http://127.0.0.1:13380/mcp"
+      "type": "remote",
+      "url": "https://mcp.scalarfx.xyz/mcp",
+      "enabled": true,
+      "headers": {
+        "Authorization": "Bearer scalarfx_..."
+      }
     }
   }
 }
 ```
 
-The API key never reaches the client — it is bound once in the server's
-environment. Sessions are stateful (`Mcp-Session-Id`); the server keeps one
-shared SDK client and clones it per session.
+- `url` — the MCP endpoint (`http(s)://host:port/mcp`). Use **https** for
+  anything beyond localhost — the API key travels in the `Authorization`
+  header.
+- `headers.Authorization` — the user's scalarfx API key; it overrides the
+  server's env-bound key for every call. Omit the header to use the server's
+  fallback key (single-user self-hosted setups).
+
+Sessions are stateful (`Mcp-Session-Id`); a client configured with `headers`
+sends them on every request of the session automatically.
 
 ## Security notes
 
-- The API key is held server-side; clients authenticate to MCP, not to
-  scalarfx.
+- Identity is per call: the `Authorization: Bearer` key (when present)
+  decides whose broker accounts are reachable; the env key is only the
+  fallback for header-less requests. Serve over **https** beyond localhost.
+- Per-key clients are cached in memory for the server lifetime; keys are
+  never logged and never appear in any tool response.
 - `add_broker` / `edit_broker` validate credentials against the **live**
   broker before anything is stored — a dead login is rejected (HTTP 422) and
   never lands in the database.

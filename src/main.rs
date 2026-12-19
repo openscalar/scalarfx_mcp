@@ -2,7 +2,8 @@
 //!
 //! Environment:
 //!   SCALARFX_URL            scalarfxd base URL (default http://127.0.0.1:1337)
-//!   SCALARFX_API_KEY        API key of the user to expose (required)
+//!   SCALARFX_API_KEY        fallback API key (required); requests carrying
+//!                           `Authorization: Bearer <key>` override it per call
 //!   SCALARFX_BROKER_SLOT    default slot when a tool call omits `slot`
 //!   SCALARFX_MCP_BIND_ADDR  bind address (default 127.0.0.1:13380)
 //!   RUST_LOG                log filter (default info)
@@ -50,10 +51,18 @@ async fn main() -> Result<()> {
         client = client.with_slot(slot);
     }
 
-    // One SDK client shared by every MCP session; the service factory hands
-    // out a cheap clone per session.
+    // The factory hands out one server handle per MCP session; each tool call
+    // resolves its SDK client from the request's `Authorization: Bearer`
+    // header, falling back to the env-bound key below.
+    let base_url = url.clone();
     let service = StreamableHttpService::new(
-        move || Ok(ScalarFxMcp::new(client.clone())),
+        move || {
+            Ok(ScalarFxMcp::new(
+                client.clone(),
+                base_url.clone(),
+                default_slot,
+            ))
+        },
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default(),
     );

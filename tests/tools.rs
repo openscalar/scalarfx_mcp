@@ -1,12 +1,56 @@
 //! Tool-layer tests: JSON Schema shape (what AI callers see), parameter →
-//! SDK request conversion, and slot resolution. The MCP transport itself is
-//! verified live (streamable HTTP handshake against a running server).
+//! SDK request conversion, slot resolution, and per-call bearer-key parsing.
+//! The MCP transport itself is verified live (streamable HTTP handshake
+//! against a running server).
 
+use http::HeaderValue;
 use scalarfx_mcp::params::{
     AddBrokerParams, CloseAllParams, DeleteBrokerParams, EditBrokerParams, OpenMarketParams,
     OrderCheckParams, PositionsParams, Slot, pinned,
 };
 use scalarfx_sdk::Client;
+
+fn headers_with_auth(value: &[u8]) -> http::HeaderMap {
+    let mut h = http::HeaderMap::new();
+    h.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_bytes(value).unwrap(),
+    );
+    h
+}
+
+#[test]
+fn bearer_api_key_parsing() {
+    use scalarfx_mcp::bearer_api_key;
+
+    // No header → fallback (server env key).
+    assert_eq!(bearer_api_key(&http::HeaderMap::new()).unwrap(), None);
+
+    // Standard and case-variant schemes.
+    let h = headers_with_auth(b"Bearer scalarfx_abc123");
+    assert_eq!(
+        bearer_api_key(&h).unwrap().as_deref(),
+        Some("scalarfx_abc123")
+    );
+    let h = headers_with_auth(b"bearer scalarfx_xyz");
+    assert_eq!(bearer_api_key(&h).unwrap().as_deref(), Some("scalarfx_xyz"));
+
+    // Surrounding whitespace is trimmed; inner content preserved.
+    let h = headers_with_auth(b"Bearer   scalarfx_key  ");
+    assert_eq!(bearer_api_key(&h).unwrap().as_deref(), Some("scalarfx_key"));
+
+    // Wrong scheme, missing token, empty token → invalid params (not fallback).
+    let h = headers_with_auth(b"Basic scalarfx_abc");
+    assert!(bearer_api_key(&h).is_err());
+    let h = headers_with_auth(b"Bearer");
+    assert!(bearer_api_key(&h).is_err());
+    let h = headers_with_auth(b"Bearer    ");
+    assert!(bearer_api_key(&h).is_err());
+
+    // Non-UTF-8 header value.
+    let h = headers_with_auth(&[0xff, 0xfe]);
+    assert!(bearer_api_key(&h).is_err());
+}
 
 #[test]
 fn open_market_schema_shape() {
