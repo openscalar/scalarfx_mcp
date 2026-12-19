@@ -153,7 +153,7 @@ fn params_convert_to_sdk_requests() {
 
 #[test]
 fn pinned_resolves_slot_without_touching_base() {
-    let base = Client::new("http://127.0.0.1:1337", "k").unwrap();
+    let base = Client::new("https://scalarfx.xyz", "k").unwrap();
     assert_eq!(pinned(&base, None).slot(), None);
     assert_eq!(pinned(&base, Some(3)).slot(), Some(3));
     assert_eq!(base.slot(), None); // the base client is unchanged

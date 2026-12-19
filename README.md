@@ -87,8 +87,12 @@ Everything comes from the environment:
 ## Running
 
 ```sh
-SCALARFX_API_KEY="scalarfx_..." cargo run --release
+cargo run --release
 # scalarfx MCP listening on http://127.0.0.1:13380/mcp
+#
+# Pure provider by default: every client must send its own
+# `Authorization: Bearer <api key>`. Set SCALARFX_API_KEY for a
+# single-user fallback identity instead.
 ```
 
 Endpoints: `POST /mcp` (streamable HTTP), `GET /health`.
